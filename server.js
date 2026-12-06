@@ -53,18 +53,28 @@ app.post("/prepare", async (req, res) => {
     await page.getByRole("button", { name: /preview/i }).click();
     await page.getByText(/playlist/i).first().waitFor({ state: "visible", timeout: 120000 });
 
-    // Playlist downloads on OFA are audio-only. Select MP3 at 128 kbps.
-    // The MP3 option label exists inside a hidden menu until its format
-    // dropdown is opened. First open the visible format control.
-    const visibleMp3Control = page.locator('button:visible').filter({ hasText: /MP3/i }).first();
-    await visibleMp3Control.waitFor({ state: "visible", timeout: 30000 });
-    await visibleMp3Control.click();
-
-    // Once the menu is open, select the visible MP3 option.
-    const mp3Option = page.getByText(/^MP3$/i).filter({ visible: true }).last();
-    await mp3Option.waitFor({ state: "visible", timeout: 30000 });
-    await mp3Option.click();
-
+    // Inspect OFA's actual visible format controls rather than guessing their type.
+    const controls = await page.locator('button:visible, [role="button"]:visible, select:visible, input:visible').evaluateAll(nodes =>
+      nodes.map(node => ({
+        tag: node.tagName,
+        role: node.getAttribute("role"),
+        text: (node.innerText || node.getAttribute("aria-label") || node.value || "").trim().slice(0, 120),
+        aria: node.getAttribute("aria-label")
+      }))
+    );
+    console.log("OFA visible controls after preview:", JSON.stringify(controls));
+    const mp3Candidates = await page.getByText(/MP3/i).evaluateAll(nodes =>
+      nodes.map(node => ({
+        tag: node.tagName,
+        text: (node.innerText || "").trim().slice(0, 80),
+        visible: !!(node.offsetWidth || node.offsetHeight || node.getClientRects().length),
+        role: node.getAttribute("role"),
+        aria: node.getAttribute("aria-label"),
+        parent: node.parentElement?.outerHTML?.slice(0, 500)
+      })).slice(0, 10)
+    );
+    console.log("OFA MP3 candidates:", JSON.stringify(mp3Candidates));
+    throw new Error("OFA format selector needs inspection; diagnostic controls logged above.");
     await page.getByRole("button", { name: /128\s*kbps/i }).click();
 
     // Wait for OFA to finish processing, then request its ZIP archive.
