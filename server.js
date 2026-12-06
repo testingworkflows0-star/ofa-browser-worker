@@ -105,7 +105,7 @@ async function runJob(job, albumUrl) {
     const formatSelect = page.locator("select.preview-select");
     await formatSelect.waitFor({ state: "attached", timeout: 30000 });
     await formatSelect.selectOption("mp3");
-    await page.getByRole("button", { name: /128\\s*kbps/i }).click();
+    await page.getByRole("button", { name: /128\s*kbps/i }).click();
 
     await page.getByRole("button", { name: /download playlist/i })
       .waitFor({ state: "visible", timeout: 840000 });
