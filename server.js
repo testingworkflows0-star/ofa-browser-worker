@@ -22,8 +22,9 @@ if (!API_KEY || !PROJECT_ID || !ACCESS_TOKEN) {
 
 const bb = new Browserbase({ apiKey: API_KEY });
 
+// Tolerant: matches English and Russian, any N, any spacing.
 const MAIN_BUTTON_RE = /download playlist|скачать плейлист/i;
-const NEXT_BATCH_RE = /download next\s+\d+|скачать следующие\s+\d+/i;
+const NEXT_BATCH_TEXT_RE = /(download\s+next|следующие)\s*\d+/i;
 const MAX_BATCHES = 100;
 
 function authorized(req, res) {
@@ -93,14 +94,13 @@ app.get("/download/:jobId", (req, res) => {
   });
 });
 
-// ---------- download syncing ----------
+// ---------- Browserbase download syncing ----------
 
-// Required by Browserbase: must be called on the page BEFORE any navigation/download.
 async function configureBrowserbaseDownloads(context, page) {
   const client = await context.newCDPSession(page);
   await client.send("Browser.setDownloadBehavior", {
     behavior: "allow",
-    downloadPath: "downloads",
+    downloadPath: "downloads",   // literal string, not an absolute path
     eventsEnabled: true
   });
 }
@@ -112,8 +112,7 @@ function extractMp3s(buffer, depth = 0) {
   let zip;
   try {
     zip = new AdmZip(buffer);
-  } catch (error) {
-    console.error("ZIP parse failed at depth", depth, error.message);
+  } catch {
     return [];
   }
   const result = [];
@@ -147,11 +146,11 @@ function buildFinalZip(mp3Entries) {
   return out.toBuffer();
 }
 
-// ---------- download retrieval (new documented API) ----------
+// ---------- Download retrieval (paginated) ----------
 
 async function listSessionDownloads(sessionId) {
   const res = await fetch(
-    `https://api.browserbase.com/v1/downloads?sessionId=${encodeURIComponent(sessionId)}`,
+    `https://api.browserbase.com/v1/downloads?sessionId=${encodeURIComponent(sessionId)}&limit=100`,
     {
       headers: {
         "X-BB-API-Key": API_KEY,
@@ -186,7 +185,6 @@ async function fetchDownloadBytes(downloadId) {
   return Buffer.from(await res.arrayBuffer());
 }
 
-// Poll until expectedCount downloads are visible (or timeout), then fetch every file.
 async function retrieveAllDownloadedFiles(sessionId, expectedCount, timeoutMs = 180000) {
   const deadline = Date.now() + timeoutMs;
   let lastCount = 0;
@@ -195,39 +193,61 @@ async function retrieveAllDownloadedFiles(sessionId, expectedCount, timeoutMs = 
     const downloads = await listSessionDownloads(sessionId);
     if (downloads.length !== lastCount) {
       lastCount = downloads.length;
-      console.log(`Downloads visible: ${downloads.length} / expected ~${expectedCount}`);
+      console.log(`[downloads] visible: ${downloads.length} / expected ~${expectedCount}`);
     }
     if (downloads.length >= expectedCount) {
       const files = [];
       for (const d of downloads) {
-        const bytes = await fetchDownloadBytes(d.id);
-        files.push({ id: d.id, filename: d.filename, mimeType: d.mimeType, bytes });
+        files.push({
+          id: d.id,
+          filename: d.filename,
+          bytes: await fetchDownloadBytes(d.id)
+        });
       }
       return files;
     }
     await new Promise(r => setTimeout(r, 2000));
   }
 
-  // Final attempt with whatever is present.
   const downloads = await listSessionDownloads(sessionId);
   if (downloads.length === 0) {
-    throw new Error("No downloads were visible for this session. Check Browserbase CDP download configuration.");
+    throw new Error("No downloads were visible for this session.");
   }
+  console.warn(`[downloads] timeout: retrieving ${downloads.length} files (expected ~${expectedCount})`);
   const files = [];
   for (const d of downloads) {
-    const bytes = await fetchDownloadBytes(d.id);
-    files.push({ id: d.id, filename: d.filename, mimeType: d.mimeType, bytes });
+    files.push({
+      id: d.id,
+      filename: d.filename,
+      bytes: await fetchDownloadBytes(d.id)
+    });
   }
-  console.warn(`Timeout: retrieved ${files.length} files (expected ~${expectedCount}).`);
   return files;
 }
 
-// ---------- browser loop ----------
+// ---------- Batch loop (fixed detection) ----------
+
+async function findNextBatchElement(page) {
+  // Prefer getByText so it matches <button>, <a>, <div>, etc.
+  const byText = page.getByText(NEXT_BATCH_TEXT_RE).first();
+  const count = await byText.count().catch(() => 0);
+  if (count > 0) return byText;
+
+  // Fallback: inspect all buttons and links manually.
+  for (const sel of ["button", "a", "[role=button]"]) {
+    const els = page.locator(sel);
+    const n = await els.count().catch(() => 0);
+    for (let i = 0; i < n; i++) {
+      const el = els.nth(i);
+      const text = (await el.innerText().catch(() => "")).trim();
+      if (NEXT_BATCH_TEXT_RE.test(text)) return el;
+    }
+  }
+  return null;
+}
 
 async function downloadAllBatches(page, job) {
   const mainButton = page.getByRole("button", { name: MAIN_BUTTON_RE }).first();
-  const nextButton = page.getByRole("button", { name: NEXT_BATCH_RE }).first();
-
   await mainButton.waitFor({ state: "visible", timeout: 840000 });
 
   let batches = 0;
@@ -235,6 +255,7 @@ async function downloadAllBatches(page, job) {
     batches += 1;
     job.batches = batches;
 
+    // Re-apply format selection each batch (page may reset it).
     await page.locator("select.preview-select").first()
       .selectOption("mp3").catch(() => {});
     await page.getByRole("button", { name: /128\s*kbps/i }).first()
@@ -245,33 +266,46 @@ async function downloadAllBatches(page, job) {
     const downloadPromise = page.waitForEvent("download", { timeout: 180000 });
     await mainButton.click();
     const download = await downloadPromise;
-
     const failure = await download.failure();
     if (failure) throw new Error(`Batch ${batches} download failed: ${failure}`);
-    console.log("Batch", batches, "download triggered:", download.suggestedFilename());
 
-    // Give Browserbase a moment to sync the file before looking for the next button.
-    await page.waitForTimeout(2500);
+    console.log(`[batch ${batches}] download triggered: ${download.suggestedFilename()}`);
 
-    const hasNext = await nextButton.isVisible().catch(() => false);
+    // --- FIX: give the page time to render the next-batch control ---
+    const nextEl = await findNextBatchElement(page);
+    let hasNext = false;
+    if (nextEl) {
+      try {
+        await nextEl.waitFor({ state: "visible", timeout: 15000 });
+        hasNext = true;
+      } catch {
+        hasNext = false;
+      }
+    }
+
     if (!hasNext) {
-      console.log("No next-batch button after batch", batches, "- done clicking.");
+      console.log(`[batch ${batches}] no next-batch element found — stopping.`);
       break;
     }
 
-    const beforeText = (await nextButton.innerText().catch(() => "")) || "";
-    await nextButton.click();
+    console.log(`[batch ${batches}] next-batch element found — clicking.`);
+    const beforeText = (await nextEl.innerText().catch(() => "")) || "";
+    await nextEl.click({ timeout: 30000 }).catch(async (err) => {
+      console.warn(`[batch ${batches}] click failed, trying JS click: ${err.message}`);
+      await nextEl.evaluate(el => el.click()).catch(() => {});
+    });
 
-    const deadline = Date.now() + 30000;
+    // Wait until the next-batch control disappears or changes label.
+    const deadline = Date.now() + 45000;
     while (Date.now() < deadline) {
-      await page.waitForTimeout(500);
-      const visible = await nextButton.isVisible().catch(() => false);
-      if (!visible) break;
-      const nowText = (await nextButton.innerText().catch(() => "")) || "";
+      await page.waitForTimeout(1000);
+      const stillThere = await findNextBatchElement(page);
+      if (!stillThere) break;
+      const nowText = (await stillThere.innerText().catch(() => "")) || "";
       if (nowText !== beforeText) break;
     }
 
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(2000);
     await mainButton.waitFor({ state: "visible", timeout: 180000 });
   }
 
@@ -281,7 +315,7 @@ async function downloadAllBatches(page, job) {
   return batches;
 }
 
-// ---------- main job ----------
+// ---------- Main job ----------
 
 async function runJob(job, albumUrl) {
   let session;
@@ -297,7 +331,6 @@ async function runJob(job, albumUrl) {
     const page = context.pages()[0] || await context.newPage();
     page.setDefaultTimeout(30000);
 
-    // 1) Configure download syncing BEFORE any navigation.
     await configureBrowserbaseDownloads(context, page);
 
     await page.goto(OFA_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
@@ -315,10 +348,8 @@ async function runJob(job, albumUrl) {
     await formatSelect.selectOption("mp3");
     await page.getByRole("button", { name: /128\s*kbps/i }).first().click();
 
-    // 2) Loop through every batch.
     const batches = await downloadAllBatches(page, job);
 
-    // 3) Release session, then retrieve individual downloaded files.
     await browser.close().catch(() => {});
     browser = null;
 
@@ -335,7 +366,6 @@ async function runJob(job, albumUrl) {
 
     const downloadedFiles = await retrieveAllDownloadedFiles(session.id, batches);
 
-    // 4) Extract MP3s from every downloaded file (ZIP or direct MP3).
     const mp3s = [];
     for (const file of downloadedFiles) {
       const lower = (file.filename || "").toLowerCase();
@@ -343,16 +373,13 @@ async function runJob(job, albumUrl) {
         mp3s.push(...extractMp3s(file.bytes));
       } else if (lower.endsWith(".mp3")) {
         mp3s.push({ name: path.basename(file.filename), data: file.bytes });
-      } else {
-        // Unknown type: try as ZIP if magic bytes match, otherwise skip.
-        if (file.bytes.length >= 2 && file.bytes.subarray(0, 2).toString() === "PK") {
-          mp3s.push(...extractMp3s(file.bytes));
-        }
+      } else if (file.bytes.length >= 2 && file.bytes.subarray(0, 2).toString() === "PK") {
+        mp3s.push(...extractMp3s(file.bytes));
       }
     }
 
     if (mp3s.length === 0) {
-      throw new Error("Downloaded files contained no MP3 tracks (expected .zip archives or .mp3 files).");
+      throw new Error("Downloaded files contained no MP3 tracks.");
     }
 
     const finalBuffer = buildFinalZip(mp3s);
@@ -363,11 +390,7 @@ async function runJob(job, albumUrl) {
     job.mp3Count = mp3s.length;
     job.status = "completed";
     console.log(
-      "OFA job completed:", job.id,
-      "| batches:", batches,
-      "| downloaded files:", downloadedFiles.length,
-      "| MP3s:", mp3s.length,
-      "| final ZIP bytes:", finalBuffer.length
+      `OFA job completed: ${job.id} | batches: ${batches} | downloaded files: ${downloadedFiles.length} | MP3s: ${mp3s.length} | ZIP bytes: ${finalBuffer.length}`
     );
   } catch (error) {
     if (downloadPath) await fs.rm(downloadPath, { force: true }).catch(() => {});
@@ -379,10 +402,7 @@ async function runJob(job, albumUrl) {
     if (session?.id && !sessionReleased) {
       await fetch(`https://api.browserbase.com/v1/sessions/${session.id}`, {
         method: "POST",
-        headers: {
-          "X-BB-API-Key": API_KEY,
-          "Content-Type": "application/json"
-        },
+        headers: { "X-BB-API-Key": API_KEY, "Content-Type": "application/json" },
         body: JSON.stringify({ projectId: PROJECT_ID, status: "REQUEST_RELEASE" })
       }).catch(() => {});
     }
