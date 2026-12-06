@@ -83,6 +83,7 @@ async function runJob(job, albumUrl) {
   let session;
   let browser;
   let downloadPath;
+  let sessionReleased = false;
 
   try {
     job.status = "running";
@@ -124,6 +125,20 @@ async function runJob(job, albumUrl) {
     const downloadFailure = await download.failure();
     if (downloadFailure) throw new Error(`OFA browser download failed: ${downloadFailure}`);
 
+    // Close and release the remote session before requesting its stored downloads.
+    await browser.close().catch(() => {});
+    browser = null;
+    const releaseResponse = await fetch(`https://api.browserbase.com/v1/sessions/${session.id}`, {
+      method: "POST",
+      headers: { "X-BB-API-Key": API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId: PROJECT_ID, status: "REQUEST_RELEASE" })
+    });
+    if (!releaseResponse.ok) {
+      throw new Error(`Browserbase session release failed: ${releaseResponse.status}`);
+    }
+    sessionReleased = true;
+    await new Promise(resolve => setTimeout(resolve, 2500));
+
     // Browserbase stores downloads in the remote session. Retrieve its ZIP
     // through the Browserbase API rather than reading a remote filesystem path.
     const archiveResponse = await fetch(
@@ -156,7 +171,7 @@ async function runJob(job, albumUrl) {
     console.error("OFA job failed:", job.id, job.error);
   } finally {
     if (browser) await browser.close().catch(() => {});
-    if (session?.id) {
+    if (session?.id && !sessionReleased) {
       await fetch(`https://api.browserbase.com/v1/sessions/${session.id}`, {
         method: "POST",
         headers: {
