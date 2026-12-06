@@ -1,0 +1,14 @@
+{
+  "name": "ofa-browser-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@browserbasehq/sdk": "^2.5.0",
+    "express": "^4.21.2",
+    "playwright-core": "^1.58.0"
+  }
+}
