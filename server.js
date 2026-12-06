@@ -76,14 +76,10 @@ app.post("/prepare", async (req, res) => {
     }
     downloadPath = path.join("/tmp", `${randomUUID()}.zip`);
     const remoteStream = await download.createReadStream();
-    await new Promise((resolve, reject) => {
-      const output = fs.createWriteStream(downloadPath);
-      remoteStream.on("error", reject);
-      output.on("error", reject);
-      output.on("finish", resolve);
-      remoteStream.pipe(output);
-    });
-    const bytes = await fs.readFile(downloadPath);
+    const chunks = [];
+    for await (const chunk of remoteStream) chunks.push(Buffer.from(chunk));
+    const bytes = Buffer.concat(chunks);
+    await fs.writeFile(downloadPath, bytes);
 
     res.setHeader("Content-Type", "application/zip");
     res.setHeader("Content-Disposition", 'attachment; filename="music-library.zip"');
