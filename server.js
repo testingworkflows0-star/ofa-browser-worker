@@ -121,13 +121,29 @@ async function runJob(job, albumUrl) {
       throw new Error("OFA did not return a ZIP archive.");
     }
 
+    const downloadFailure = await download.failure();
+    if (downloadFailure) throw new Error(`OFA browser download failed: ${downloadFailure}`);
+
+    // Browserbase stores downloads in the remote session. Retrieve its ZIP
+    // through the Browserbase API rather than reading a remote filesystem path.
+    const archiveResponse = await fetch(
+      `https://api.browserbase.com/v1/sessions/${session.id}/downloads`,
+      {
+        headers: { "X-BB-API-Key": API_KEY, "Accept": "application/zip" },
+        signal: AbortSignal.timeout(120000)
+      }
+    );
+    if (!archiveResponse.ok) {
+      const details = await archiveResponse.text().catch(() => "");
+      throw new Error(`Browserbase downloads API returned ${archiveResponse.status}: ${details.slice(0, 500)}`);
+    }
+
+    const bytes = Buffer.from(await archiveResponse.arrayBuffer());
+    if (bytes.length < 4 || bytes.subarray(0, 2).toString() !== "PK") {
+      throw new Error(`Browserbase returned an invalid/empty ZIP archive (${bytes.length} bytes, content-type: ${archiveResponse.headers.get("content-type") || "unknown"}).`);
+    }
+
     downloadPath = path.join("/tmp", `${job.id}.zip`);
-    const remoteStream = await download.createReadStream();
-    if (!remoteStream) throw new Error("Could not read the ZIP download stream.");
-    const chunks = [];
-    for await (const chunk of remoteStream) chunks.push(Buffer.from(chunk));
-    const bytes = Buffer.concat(chunks);
-    if (!bytes.length) throw new Error("OFA returned an empty ZIP archive.");
     await fs.writeFile(downloadPath, bytes);
 
     job.filePath = downloadPath;
