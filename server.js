@@ -54,9 +54,16 @@ app.post("/prepare", async (req, res) => {
     await page.getByText(/playlist/i).first().waitFor({ state: "visible", timeout: 120000 });
 
     // Playlist downloads on OFA are audio-only. Select MP3 at 128 kbps.
-    const mp3 = page.getByText(/^MP3$/i).first();
-    await mp3.waitFor({ state: "visible", timeout: 60000 });
-    await mp3.click();
+    // The MP3 option label exists inside a hidden menu until its format
+    // dropdown is opened. First open the visible format control.
+    const visibleMp3Control = page.locator('button:visible').filter({ hasText: /MP3/i }).first();
+    await visibleMp3Control.waitFor({ state: "visible", timeout: 30000 });
+    await visibleMp3Control.click();
+
+    // Once the menu is open, select the visible MP3 option.
+    const mp3Option = page.getByText(/^MP3$/i).filter({ visible: true }).last();
+    await mp3Option.waitFor({ state: "visible", timeout: 30000 });
+    await mp3Option.click();
 
     await page.getByRole("button", { name: /128\s*kbps/i }).click();
 
