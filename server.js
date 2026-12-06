@@ -53,28 +53,11 @@ app.post("/prepare", async (req, res) => {
     await page.getByRole("button", { name: /preview/i }).click();
     await page.getByText(/playlist/i).first().waitFor({ state: "visible", timeout: 120000 });
 
-    // Inspect OFA's actual visible format controls rather than guessing their type.
-    const controls = await page.locator('button:visible, [role="button"]:visible, select:visible, input:visible').evaluateAll(nodes =>
-      nodes.map(node => ({
-        tag: node.tagName,
-        role: node.getAttribute("role"),
-        text: (node.innerText || node.getAttribute("aria-label") || node.value || "").trim().slice(0, 120),
-        aria: node.getAttribute("aria-label")
-      }))
-    );
-    console.log("OFA visible controls after preview:", JSON.stringify(controls));
-    const mp3Candidates = await page.getByText(/MP3/i).evaluateAll(nodes =>
-      nodes.map(node => ({
-        tag: node.tagName,
-        text: (node.innerText || "").trim().slice(0, 80),
-        visible: !!(node.offsetWidth || node.offsetHeight || node.getClientRects().length),
-        role: node.getAttribute("role"),
-        aria: node.getAttribute("aria-label"),
-        parent: node.parentElement?.outerHTML?.slice(0, 500)
-      })).slice(0, 10)
-    );
-    console.log("OFA MP3 candidates:", JSON.stringify(mp3Candidates));
-    throw new Error("OFA format selector needs inspection; diagnostic controls logged above.");
+    // OFA uses a native select element; the visible MP3 text is only
+    // a custom-rendered label. Select the native option directly.
+    const formatSelect = page.locator('select.preview-select');
+    await formatSelect.waitFor({ state: "attached", timeout: 30000 });
+    await formatSelect.selectOption("mp3");
     await page.getByRole("button", { name: /128\s*kbps/i }).click();
 
     // Wait for OFA to finish processing, then request its ZIP archive.
