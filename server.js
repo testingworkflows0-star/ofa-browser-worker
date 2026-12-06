@@ -13,6 +13,7 @@ const API_KEY = process.env.BROWSERBASE_API_KEY;
 const PROJECT_ID = process.env.BROWSERBASE_PROJECT_ID;
 const ACCESS_TOKEN = process.env.WORKER_ACCESS_TOKEN;
 const OFA_URL = "https://oneforalldownloader.com/";
+const jobs = new Map();
 
 if (!API_KEY || !PROJECT_ID || !ACCESS_TOKEN) {
   throw new Error("Set BROWSERBASE_API_KEY, BROWSERBASE_PROJECT_ID and WORKER_ACCESS_TOKEN");
@@ -20,23 +21,71 @@ if (!API_KEY || !PROJECT_ID || !ACCESS_TOKEN) {
 
 const bb = new Browserbase({ apiKey: API_KEY });
 
+function authorized(req, res) {
+  if (req.get("authorization") !== `Bearer ${ACCESS_TOKEN}`) {
+    res.status(401).json({ error: "Unauthorized" });
+    return false;
+  }
+  return true;
+}
+
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
-app.post("/prepare", async (req, res) => {
-  if (req.get("authorization") !== `Bearer ${ACCESS_TOKEN}`) {
-    return res.status(401).json({ error: "Unauthorized" });
-  }
+// Starts a job and responds immediately. The browser work runs in the background.
+app.post("/prepare", (req, res) => {
+  if (!authorized(req, res)) return;
 
   const albumUrl = String(req.body?.url || "").trim();
   if (!/^https?:\/\//i.test(albumUrl)) {
     return res.status(400).json({ error: "A valid album or playlist URL is required." });
   }
 
+  const jobId = randomUUID();
+  const job = { id: jobId, status: "queued", createdAt: Date.now(), filePath: null, error: null };
+  jobs.set(jobId, job);
+
+  res.status(202).json({ jobId, status: job.status });
+  setImmediate(() => runJob(job, albumUrl).catch((error) => {
+    job.status = "failed";
+    job.error = error?.message || "Download failed";
+    console.error("OFA job failed:", job.id, job.error);
+  }));
+});
+
+app.get("/status/:jobId", (req, res) => {
+  if (!authorized(req, res)) return;
+  const job = jobs.get(req.params.jobId);
+  if (!job) return res.status(404).json({ error: "Job not found" });
+  return res.json({
+    jobId: job.id,
+    status: job.status,
+    error: job.status === "failed" ? job.error : undefined,
+    downloadUrl: job.status === "completed" ? `/download/${job.id}` : undefined
+  });
+});
+
+app.get("/download/:jobId", (req, res) => {
+  if (!authorized(req, res)) return;
+  const job = jobs.get(req.params.jobId);
+  if (!job) return res.status(404).json({ error: "Job not found" });
+  if (job.status !== "completed" || !job.filePath) {
+    return res.status(409).json({ error: "ZIP is not ready yet", status: job.status });
+  }
+
+  res.download(job.filePath, "music-library.zip", async (error) => {
+    if (error) console.error("ZIP delivery failed:", job.id, error.message);
+    await fs.rm(job.filePath, { force: true }).catch(() => {});
+    jobs.delete(job.id);
+  });
+});
+
+async function runJob(job, albumUrl) {
   let session;
   let browser;
   let downloadPath;
 
   try {
+    job.status = "running";
     session = await bb.sessions.create({ projectId: PROJECT_ID, timeout: 900 });
     browser = await chromium.connectOverCDP(session.connectUrl);
     const context = browser.contexts()[0];
@@ -53,14 +102,11 @@ app.post("/prepare", async (req, res) => {
     await page.getByRole("button", { name: /preview/i }).click();
     await page.getByText(/playlist/i).first().waitFor({ state: "visible", timeout: 120000 });
 
-    // OFA uses a native select element; the visible MP3 text is only
-    // a custom-rendered label. Select the native option directly.
-    const formatSelect = page.locator('select.preview-select');
+    const formatSelect = page.locator("select.preview-select");
     await formatSelect.waitFor({ state: "attached", timeout: 30000 });
     await formatSelect.selectOption("mp3");
-    await page.getByRole("button", { name: /128\s*kbps/i }).click();
+    await page.getByRole("button", { name: /128\\s*kbps/i }).click();
 
-    // Wait for OFA to finish processing, then request its ZIP archive.
     await page.getByRole("button", { name: /download playlist/i })
       .waitFor({ state: "visible", timeout: 840000 });
 
@@ -74,27 +120,26 @@ app.post("/prepare", async (req, res) => {
     if (!filename.toLowerCase().endsWith(".zip")) {
       throw new Error("OFA did not return a ZIP archive.");
     }
-    downloadPath = path.join("/tmp", `${randomUUID()}.zip`);
+
+    downloadPath = path.join("/tmp", `${job.id}.zip`);
     const remoteStream = await download.createReadStream();
+    if (!remoteStream) throw new Error("Could not read the ZIP download stream.");
     const chunks = [];
     for await (const chunk of remoteStream) chunks.push(Buffer.from(chunk));
     const bytes = Buffer.concat(chunks);
+    if (!bytes.length) throw new Error("OFA returned an empty ZIP archive.");
     await fs.writeFile(downloadPath, bytes);
 
-    res.setHeader("Content-Type", "application/zip");
-    res.setHeader("Content-Disposition", 'attachment; filename="music-library.zip"');
-    res.setHeader("Content-Length", bytes.length);
-    return res.send(bytes);
+    job.filePath = downloadPath;
+    job.status = "completed";
+    console.log("OFA job completed:", job.id, "ZIP bytes:", bytes.length);
   } catch (error) {
-    console.error("OFA job failed:", error?.message || error);
-    if (!res.headersSent) {
-      return res.status(502).json({
-        error: "The OFA job did not finish. Check the playlist URL and OFA's availability, then try again."
-      });
-    }
-  } finally {
     if (downloadPath) await fs.rm(downloadPath, { force: true }).catch(() => {});
-    // Release the Browserbase session through its API; do not expose its credentials.
+    job.status = "failed";
+    job.error = error?.message || "Download failed";
+    console.error("OFA job failed:", job.id, job.error);
+  } finally {
+    if (browser) await browser.close().catch(() => {});
     if (session?.id) {
       await fetch(`https://api.browserbase.com/v1/sessions/${session.id}`, {
         method: "POST",
@@ -106,6 +151,6 @@ app.post("/prepare", async (req, res) => {
       }).catch(() => {});
     }
   }
-});
+}
 
 app.listen(PORT, () => console.log(`OFA worker listening on ${PORT}`));
