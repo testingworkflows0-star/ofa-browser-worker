@@ -75,7 +75,14 @@ app.post("/prepare", async (req, res) => {
       throw new Error("OFA did not return a ZIP archive.");
     }
     downloadPath = path.join("/tmp", `${randomUUID()}.zip`);
-    await download.saveAs(downloadPath);
+    const remoteStream = await download.createReadStream();
+    await new Promise((resolve, reject) => {
+      const output = fs.createWriteStream(downloadPath);
+      remoteStream.on("error", reject);
+      output.on("error", reject);
+      output.on("finish", resolve);
+      remoteStream.pipe(output);
+    });
     const bytes = await fs.readFile(downloadPath);
 
     res.setHeader("Content-Type", "application/zip");
