@@ -6,7 +6,7 @@ import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const VERSION = "2026-12-07-final";
+const VERSION = "2026-12-07-final-2";
 const app = express();
 app.use(express.json({ limit: "32kb" }));
 
@@ -201,7 +201,7 @@ async function findNextBatchElement(page) {
   return null;
 }
 
-// Click the button, await the download event AND the file to finish transferring.
+// Click, await the download event, then await full file transfer.
 // Returns the download handle, or null if no download started within timeoutMs.
 async function clickAndAwaitComplete(button, timeoutMs) {
   const page = button.page();
@@ -213,7 +213,7 @@ async function clickAndAwaitComplete(button, timeoutMs) {
   const dl = await dlPromise;
   if (!dl) return null;
   try {
-    await dl.path(); // resolves ONLY when the file has fully downloaded
+    await dl.path(); // resolves only when transfer completes
   } catch (err) {
     throw new Error(`Download failed: ${err.message}`);
   }
@@ -221,47 +221,65 @@ async function clickAndAwaitComplete(button, timeoutMs) {
 }
 
 async function downloadAllBatches(page, job) {
+  const MAX_ATTEMPTS = 30;
+  const MAX_SAME_FILENAME_REPEAT = 4;
   const mainButton = page.getByRole("button", { name: MAIN_BUTTON_RE }).first();
   await mainButton.waitFor({ state: "visible", timeout: 840000 });
 
-  let batches = 0;
-  while (batches < MAX_BATCHES) {
-    // Re-apply format selection in case the page reset it.
+  let attempts = 0;
+  let consecutiveSame = 0;
+  let lastFilename = null;
+  const uniqueFilenames = new Set();
+
+  while (attempts < MAX_ATTEMPTS) {
+    attempts += 1;
+
     await page.locator("select.preview-select").first().selectOption("mp3").catch(() => {});
     await page.getByRole("button", { name: /128\s*kbps/i }).first().click({ timeout: 5000 }).catch(() => {});
-    await mainButton.waitFor({ state: "visible", timeout: 840000 });
+    await mainButton.waitFor({ state: "visible", timeout: 180000 });
 
-    console.log(`[attempt ${batches + 1}] clicking Download Playlist and awaiting full transfer...`);
+    console.log(`[attempt ${attempts}] clicking Download Playlist and awaiting full transfer...`);
     const dl = await clickAndAwaitComplete(mainButton, 180000);
     if (!dl) {
-      console.log(`[attempt ${batches + 1}] no download started — assuming no more batches.`);
+      console.log(`[attempt ${attempts}] no download started — assuming done.`);
       break;
     }
-    batches += 1;
-    job.batches = batches;
-    scheduleSave();
-    console.log(`[batch ${batches}] fully downloaded: ${dl.suggestedFilename()}`);
+    const filename = dl.suggestedFilename() || `unknown-${attempts}.zip`;
+    console.log(`[attempt ${attempts}] fully downloaded: ${filename}`);
 
-    // Give the site time to reveal the next-batch control (if any).
-    console.log(`[batch ${batches}] waiting 20s for UI to update...`);
-    await page.waitForTimeout(20000);
+    if (filename === lastFilename) {
+      consecutiveSame += 1;
+      console.log(`[attempt ${attempts}] same filename as last (${consecutiveSame}/${MAX_SAME_FILENAME_REPEAT})`);
+    } else {
+      consecutiveSame = 0;
+      lastFilename = filename;
+      uniqueFilenames.add(filename);
+      console.log(`[attempt ${attempts}] NEW batch detected (${uniqueFilenames.size} unique so far)`);
+    }
+
+    if (consecutiveSame >= MAX_SAME_FILENAME_REPEAT) {
+      console.log(`[attempt ${attempts}] filename repeated ${consecutiveSame} times in a row — stopping.`);
+      break;
+    }
+
+    job.batches = attempts;
+    scheduleSave();
 
     const next = await findNextBatchElement(page);
     if (next) {
-      console.log(`[batch ${batches}] next-batch control found: "${next.text.slice(0, 80)}" — clicking`);
-      await next.loc.click({ timeout: 30000 }).catch(async (err) => {
-        console.warn(`[batch ${batches}] next-batch click failed (${err.message}), JS clicking`);
+      console.log(`[attempt ${attempts}] next-batch control found — clicking`);
+      await next.loc.click({ timeout: 30000 }).catch(async () => {
         await next.loc.evaluate(el => el.click()).catch(() => {});
       });
-      await page.waitForTimeout(4000);
-      await mainButton.waitFor({ state: "visible", timeout: 180000 });
+      await page.waitForTimeout(3000);
     } else {
-      console.log(`[batch ${batches}] no next-batch control visible — will try Download Playlist again.`);
+      console.log(`[attempt ${attempts}] no next-batch control — waiting 15s for page to advance...`);
+      await page.waitForTimeout(15000);
     }
   }
 
-  if (batches >= MAX_BATCHES) throw new Error(`Stopped after ${MAX_BATCHES} batches (possible loop).`);
-  return batches;
+  if (attempts >= MAX_ATTEMPTS) console.warn(`[loop] hit max attempts (${MAX_ATTEMPTS})`);
+  return Math.max(uniqueFilenames.size, 1);
 }
 
 async function runJob(job, albumUrl) {
@@ -294,7 +312,7 @@ async function runJob(job, albumUrl) {
     await formatSelect.selectOption("mp3");
     await page.getByRole("button", { name: /128\s*kbps/i }).first().click();
 
-    const batches = await downloadAllBatches(page, job);
+    const expectedBatches = await downloadAllBatches(page, job);
 
     await browser.close().catch(() => {});
     browser = null;
@@ -307,7 +325,7 @@ async function runJob(job, albumUrl) {
     sessionReleased = true;
     await new Promise(r => setTimeout(r, 2500));
 
-    const downloadedFiles = await retrieveAllDownloadedFiles(session.id, batches);
+    const downloadedFiles = await retrieveAllDownloadedFiles(session.id, expectedBatches);
 
     const mp3s = [];
     for (const file of downloadedFiles) {
@@ -327,7 +345,7 @@ async function runJob(job, albumUrl) {
     job.status = "completed";
     job.completedAt = Date.now();
     scheduleSave();
-    console.log(`OFA job completed: ${job.id} | batches: ${batches} | downloaded files: ${downloadedFiles.length} | MP3s in final ZIP: ${mp3s.length} | ZIP bytes: ${finalBuffer.length}`);
+    console.log(`OFA job completed: ${job.id} | attempts: ${job.batches} | downloaded files: ${downloadedFiles.length} | MP3s in final ZIP: ${mp3s.length} | ZIP bytes: ${finalBuffer.length}`);
   } catch (error) {
     if (downloadPath) await fs.rm(downloadPath, { force: true }).catch(() => {});
     job.status = "failed"; job.error = error?.message || "Download failed";
