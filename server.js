@@ -13,7 +13,11 @@ const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.BROWSERBASE_API_KEY;
 const PROJECT_ID = process.env.BROWSERBASE_PROJECT_ID;
 const ACCESS_TOKEN = process.env.WORKER_ACCESS_TOKEN;
+const DATA_DIR = process.env.DATA_DIR || "/tmp";
+const JOBS_FILE = path.join(DATA_DIR, "jobs.json");
+const FILE_TTL_MS = Number(process.env.FILE_TTL_MS) || 60 * 60 * 1000;
 const OFA_URL = "https://oneforalldownloader.com/";
+
 const jobs = new Map();
 
 if (!API_KEY || !PROJECT_ID || !ACCESS_TOKEN) {
@@ -22,10 +26,58 @@ if (!API_KEY || !PROJECT_ID || !ACCESS_TOKEN) {
 
 const bb = new Browserbase({ apiKey: API_KEY });
 
-// Tolerant: matches English and Russian, any N, any spacing.
 const MAIN_BUTTON_RE = /download playlist|скачать плейлист/i;
 const NEXT_BATCH_TEXT_RE = /(download\s+next|следующие)\s*\d+/i;
 const MAX_BATCHES = 100;
+
+// ---------- persistence ----------
+
+async function ensureDataDir() {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+}
+
+async function loadJobs() {
+  try {
+    const raw = await fs.readFile(JOBS_FILE, "utf8");
+    const obj = JSON.parse(raw);
+    for (const [id, job] of Object.entries(obj)) jobs.set(id, job);
+    console.log(`[persist] loaded ${jobs.size} jobs from ${JOBS_FILE}`);
+  } catch (err) {
+    if (err.code !== "ENOENT") console.warn("[persist] load failed:", err.message);
+  }
+}
+
+async function flushSave() {
+  try {
+    const obj = Object.fromEntries(jobs);
+    await fs.writeFile(JOBS_FILE, JSON.stringify(obj), "utf8");
+  } catch (err) {
+    console.warn("[persist] save failed:", err.message);
+  }
+}
+
+let saveTimer = null;
+function scheduleSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    flushSave();
+  }, 200);
+}
+
+async function cleanupOldJobs() {
+  const now = Date.now();
+  for (const [id, job] of jobs) {
+    if ((job.status === "completed" || job.status === "failed") &&
+        job.completedAt && now - job.completedAt > FILE_TTL_MS) {
+      if (job.filePath) await fs.rm(job.filePath, { force: true }).catch(() => {});
+      jobs.delete(id);
+      scheduleSave();
+    }
+  }
+}
+
+// ---------- auth ----------
 
 function authorized(req, res) {
   if (req.get("authorization") !== `Bearer ${ACCESS_TOKEN}`) {
@@ -35,7 +87,9 @@ function authorized(req, res) {
   return true;
 }
 
-app.get("/health", (_req, res) => res.json({ ok: true }));
+app.get("/health", (_req, res) => res.json({ ok: true, jobs: jobs.size }));
+
+// ---------- routes ----------
 
 app.post("/prepare", (req, res) => {
   if (!authorized(req, res)) return;
@@ -56,11 +110,14 @@ app.post("/prepare", (req, res) => {
     mp3Count: 0
   };
   jobs.set(jobId, job);
+  scheduleSave();
 
   res.status(202).json({ jobId, status: job.status });
   setImmediate(() => runJob(job, albumUrl).catch((error) => {
     job.status = "failed";
     job.error = error?.message || "Download failed";
+    job.completedAt = Date.now();
+    scheduleSave();
     console.error("OFA job failed:", job.id, job.error);
   }));
 });
@@ -68,7 +125,13 @@ app.post("/prepare", (req, res) => {
 app.get("/status/:jobId", (req, res) => {
   if (!authorized(req, res)) return;
   const job = jobs.get(req.params.jobId);
-  if (!job) return res.status(404).json({ error: "Job not found" });
+  console.log(`[status] ${req.params.jobId} → ${job ? job.status : "NOT FOUND"} (in memory: ${jobs.size})`);
+  if (!job) {
+    return res.status(404).json({
+      error: "Job not found",
+      hint: "If the server restarted mid-run this job no longer exists. Retry /prepare."
+    });
+  }
   return res.json({
     jobId: job.id,
     status: job.status,
@@ -86,11 +149,10 @@ app.get("/download/:jobId", (req, res) => {
   if (job.status !== "completed" || !job.filePath) {
     return res.status(409).json({ error: "ZIP is not ready yet", status: job.status });
   }
-
-  res.download(job.filePath, "music-library.zip", async (error) => {
+  // Do NOT delete the job here — TTL cleanup handles it so repeated status
+  // checks and retries don't hit a 404 after a successful download.
+  res.download(job.filePath, "music-library.zip", (error) => {
     if (error) console.error("ZIP delivery failed:", job.id, error.message);
-    await fs.rm(job.filePath, { force: true }).catch(() => {});
-    jobs.delete(job.id);
   });
 });
 
@@ -100,7 +162,7 @@ async function configureBrowserbaseDownloads(context, page) {
   const client = await context.newCDPSession(page);
   await client.send("Browser.setDownloadBehavior", {
     behavior: "allow",
-    downloadPath: "downloads",   // literal string, not an absolute path
+    downloadPath: "downloads",
     eventsEnabled: true
   });
 }
@@ -110,11 +172,7 @@ async function configureBrowserbaseDownloads(context, page) {
 function extractMp3s(buffer, depth = 0) {
   if (depth > 3) return [];
   let zip;
-  try {
-    zip = new AdmZip(buffer);
-  } catch {
-    return [];
-  }
+  try { zip = new AdmZip(buffer); } catch { return []; }
   const result = [];
   for (const entry of zip.getEntries()) {
     if (entry.isDirectory) continue;
@@ -146,16 +204,13 @@ function buildFinalZip(mp3Entries) {
   return out.toBuffer();
 }
 
-// ---------- Download retrieval (paginated) ----------
+// ---------- Download retrieval ----------
 
 async function listSessionDownloads(sessionId) {
   const res = await fetch(
     `https://api.browserbase.com/v1/downloads?sessionId=${encodeURIComponent(sessionId)}&limit=100`,
     {
-      headers: {
-        "X-BB-API-Key": API_KEY,
-        "Accept": "application/json"
-      },
+      headers: { "X-BB-API-Key": API_KEY, "Accept": "application/json" },
       signal: AbortSignal.timeout(60000)
     }
   );
@@ -171,10 +226,7 @@ async function fetchDownloadBytes(downloadId) {
   const res = await fetch(
     `https://api.browserbase.com/v1/downloads/${encodeURIComponent(downloadId)}`,
     {
-      headers: {
-        "X-BB-API-Key": API_KEY,
-        "Accept": "application/octet-stream"
-      },
+      headers: { "X-BB-API-Key": API_KEY, "Accept": "application/octet-stream" },
       signal: AbortSignal.timeout(120000)
     }
   );
@@ -198,11 +250,7 @@ async function retrieveAllDownloadedFiles(sessionId, expectedCount, timeoutMs = 
     if (downloads.length >= expectedCount) {
       const files = [];
       for (const d of downloads) {
-        files.push({
-          id: d.id,
-          filename: d.filename,
-          bytes: await fetchDownloadBytes(d.id)
-        });
+        files.push({ id: d.id, filename: d.filename, bytes: await fetchDownloadBytes(d.id) });
       }
       return files;
     }
@@ -210,30 +258,21 @@ async function retrieveAllDownloadedFiles(sessionId, expectedCount, timeoutMs = 
   }
 
   const downloads = await listSessionDownloads(sessionId);
-  if (downloads.length === 0) {
-    throw new Error("No downloads were visible for this session.");
-  }
+  if (downloads.length === 0) throw new Error("No downloads were visible for this session.");
   console.warn(`[downloads] timeout: retrieving ${downloads.length} files (expected ~${expectedCount})`);
   const files = [];
   for (const d of downloads) {
-    files.push({
-      id: d.id,
-      filename: d.filename,
-      bytes: await fetchDownloadBytes(d.id)
-    });
+    files.push({ id: d.id, filename: d.filename, bytes: await fetchDownloadBytes(d.id) });
   }
   return files;
 }
 
-// ---------- Batch loop (fixed detection) ----------
+// ---------- Batch loop ----------
 
 async function findNextBatchElement(page) {
-  // Prefer getByText so it matches <button>, <a>, <div>, etc.
   const byText = page.getByText(NEXT_BATCH_TEXT_RE).first();
-  const count = await byText.count().catch(() => 0);
-  if (count > 0) return byText;
+  if ((await byText.count().catch(() => 0)) > 0) return byText;
 
-  // Fallback: inspect all buttons and links manually.
   for (const sel of ["button", "a", "[role=button]"]) {
     const els = page.locator(sel);
     const n = await els.count().catch(() => 0);
@@ -254,10 +293,9 @@ async function downloadAllBatches(page, job) {
   while (batches < MAX_BATCHES) {
     batches += 1;
     job.batches = batches;
+    scheduleSave();
 
-    // Re-apply format selection each batch (page may reset it).
-    await page.locator("select.preview-select").first()
-      .selectOption("mp3").catch(() => {});
+    await page.locator("select.preview-select").first().selectOption("mp3").catch(() => {});
     await page.getByRole("button", { name: /128\s*kbps/i }).first()
       .click({ timeout: 5000 }).catch(() => {});
 
@@ -268,21 +306,16 @@ async function downloadAllBatches(page, job) {
     const download = await downloadPromise;
     const failure = await download.failure();
     if (failure) throw new Error(`Batch ${batches} download failed: ${failure}`);
-
     console.log(`[batch ${batches}] download triggered: ${download.suggestedFilename()}`);
 
-    // --- FIX: give the page time to render the next-batch control ---
     const nextEl = await findNextBatchElement(page);
     let hasNext = false;
     if (nextEl) {
       try {
         await nextEl.waitFor({ state: "visible", timeout: 15000 });
         hasNext = true;
-      } catch {
-        hasNext = false;
-      }
+      } catch { hasNext = false; }
     }
-
     if (!hasNext) {
       console.log(`[batch ${batches}] no next-batch element found — stopping.`);
       break;
@@ -295,7 +328,6 @@ async function downloadAllBatches(page, job) {
       await nextEl.evaluate(el => el.click()).catch(() => {});
     });
 
-    // Wait until the next-batch control disappears or changes label.
     const deadline = Date.now() + 45000;
     while (Date.now() < deadline) {
       await page.waitForTimeout(1000);
@@ -309,9 +341,7 @@ async function downloadAllBatches(page, job) {
     await mainButton.waitFor({ state: "visible", timeout: 180000 });
   }
 
-  if (batches >= MAX_BATCHES) {
-    throw new Error(`Stopped after ${MAX_BATCHES} batches (possible loop).`);
-  }
+  if (batches >= MAX_BATCHES) throw new Error(`Stopped after ${MAX_BATCHES} batches (possible loop).`);
   return batches;
 }
 
@@ -325,6 +355,8 @@ async function runJob(job, albumUrl) {
 
   try {
     job.status = "running";
+    scheduleSave();
+
     session = await bb.sessions.create({ projectId: PROJECT_ID, timeout: 900 });
     browser = await chromium.connectOverCDP(session.connectUrl);
     const context = browser.contexts()[0];
@@ -358,9 +390,7 @@ async function runJob(job, albumUrl) {
       headers: { "X-BB-API-Key": API_KEY, "Content-Type": "application/json" },
       body: JSON.stringify({ projectId: PROJECT_ID, status: "REQUEST_RELEASE" })
     });
-    if (!releaseResponse.ok) {
-      throw new Error(`Browserbase session release failed: ${releaseResponse.status}`);
-    }
+    if (!releaseResponse.ok) throw new Error(`Browserbase session release failed: ${releaseResponse.status}`);
     sessionReleased = true;
     await new Promise(resolve => setTimeout(resolve, 2500));
 
@@ -377,25 +407,24 @@ async function runJob(job, albumUrl) {
         mp3s.push(...extractMp3s(file.bytes));
       }
     }
-
-    if (mp3s.length === 0) {
-      throw new Error("Downloaded files contained no MP3 tracks.");
-    }
+    if (mp3s.length === 0) throw new Error("Downloaded files contained no MP3 tracks.");
 
     const finalBuffer = buildFinalZip(mp3s);
-    downloadPath = path.join("/tmp", `${job.id}.zip`);
+    downloadPath = path.join(DATA_DIR, `${job.id}.zip`);
     await fs.writeFile(downloadPath, finalBuffer);
 
     job.filePath = downloadPath;
     job.mp3Count = mp3s.length;
     job.status = "completed";
-    console.log(
-      `OFA job completed: ${job.id} | batches: ${batches} | downloaded files: ${downloadedFiles.length} | MP3s: ${mp3s.length} | ZIP bytes: ${finalBuffer.length}`
-    );
+    job.completedAt = Date.now();
+    scheduleSave();
+    console.log(`OFA job completed: ${job.id} | batches: ${batches} | downloaded files: ${downloadedFiles.length} | MP3s: ${mp3s.length} | ZIP bytes: ${finalBuffer.length}`);
   } catch (error) {
     if (downloadPath) await fs.rm(downloadPath, { force: true }).catch(() => {});
     job.status = "failed";
     job.error = error?.message || "Download failed";
+    job.completedAt = Date.now();
+    scheduleSave();
     console.error("OFA job failed:", job.id, job.error);
   } finally {
     if (browser) await browser.close().catch(() => {});
@@ -409,4 +438,42 @@ async function runJob(job, albumUrl) {
   }
 }
 
-app.listen(PORT, () => console.log(`OFA worker listening on ${PORT}`));
+// ---------- Bootstrap ----------
+
+async function bootstrap() {
+  await ensureDataDir();
+  await loadJobs();
+
+  // Any job that was running when the process died is unrecoverable —
+  // mark as failed so n8n sees "failed" instead of a silent 404.
+  let stale = 0;
+  for (const [, job] of jobs) {
+    if (job.status === "running" || job.status === "queued") {
+      job.status = "failed";
+      job.error = "Server restarted while job was in progress. Retry /prepare.";
+      job.completedAt = Date.now();
+      stale += 1;
+    }
+  }
+  if (stale > 0) {
+    console.log(`[bootstrap] marked ${stale} stale in-flight job(s) as failed`);
+    await flushSave();
+  }
+
+  setInterval(cleanupOldJobs, 5 * 60 * 1000);
+
+  process.on("SIGTERM", async () => {
+    console.log("SIGTERM received — flushing jobs before exit.");
+    await flushSave().catch(() => {});
+    process.exit(0);
+  });
+
+  app.listen(PORT, "0.0.0.0", () =>
+    console.log(`OFA worker listening on ${PORT} (DATA_DIR=${DATA_DIR}, jobs loaded: ${jobs.size})`)
+  );
+}
+
+bootstrap().catch((err) => {
+  console.error("Fatal bootstrap error:", err);
+  process.exit(1);
+});
