@@ -6,7 +6,7 @@ import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const VERSION = "2026-12-07-final-3";
+const VERSION = "2026-12-07-final-4";
 const app = express();
 app.use(express.json({ limit: "32kb" }));
 
@@ -203,8 +203,6 @@ async function findNextBatchElement(page) {
   return null;
 }
 
-// Click Download Playlist and wait for the download event to fire.
-// Retries once after 5s if the first click didn't trigger anything.
 async function clickAndAwaitDownload(page, mainButton, attemptNum) {
   for (let tryNum = 1; tryNum <= 2; tryNum++) {
     if (tryNum > 1) {
@@ -234,7 +232,6 @@ async function downloadAllBatches(page, job) {
   const mainButton = page.getByRole("button", { name: MAIN_BUTTON_RE }).first();
   await mainButton.waitFor({ state: "visible", timeout: 840000 });
 
-  // Let the page finish loading all JS handlers before the first click.
   await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
   await page.waitForTimeout(2000);
 
@@ -342,6 +339,14 @@ async function runJob(job, albumUrl) {
 
     const downloadedFiles = await retrieveAllDownloadedFiles(session.id, expectedBatches);
 
+    // ---- ORDERING FIX (part 1) ----
+    // Sort batch ZIPs by filename with natural/numeric compare so (1_10) sorts
+    // before (11_14), instead of lexicographically where "_" > "1".
+    downloadedFiles.sort((a, b) =>
+      (a.filename || "").localeCompare(b.filename || "", undefined, { numeric: true })
+    );
+    console.log(`[order] batches (sorted): ${downloadedFiles.map(f => f.filename).join(", ")}`);
+
     const mp3s = [];
     for (const file of downloadedFiles) {
       const lower = (file.filename || "").toLowerCase();
@@ -350,6 +355,12 @@ async function runJob(job, albumUrl) {
       else if (file.bytes.length >= 2 && file.bytes.subarray(0, 2).toString() === "PK") mp3s.push(...extractMp3s(file.bytes));
     }
     if (mp3s.length === 0) throw new Error("Downloaded files contained no MP3 tracks.");
+
+    // ---- ORDERING FIX (part 2) ----
+    // Sort the individual MP3s by filename with natural/numeric compare so
+    // 1.mp3 < 2.mp3 < ... < 10.mp3 < 11.mp3 (lexicographic alone would put 10 before 2).
+    mp3s.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    console.log(`[order] first 5 tracks: ${mp3s.slice(0, 5).map(m => m.name).join(", ")}`);
 
     const finalBuffer = buildFinalZip(mp3s);
     downloadPath = path.join(DATA_DIR, `${job.id}.zip`);
