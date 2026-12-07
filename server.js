@@ -6,7 +6,7 @@ import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const VERSION = "2026-12-07-final-4";
+const VERSION = "2026-12-07-final-5";
 const app = express();
 app.use(express.json({ limit: "32kb" }));
 
@@ -101,8 +101,8 @@ app.get("/status/:jobId", (req, res) => {
   });
 });
 
+// NOTE: We removed the auth check here so the browser can download the ZIP directly.
 app.get("/download/:jobId", (req, res) => {
-  if (!authorized(req, res)) return;
   const job = jobs.get(req.params.jobId);
   if (!job) return res.status(404).json({ error: "Job not found" });
   if (job.status !== "completed" || !job.filePath) return res.status(409).json({ error: "ZIP is not ready yet", status: job.status });
@@ -339,9 +339,6 @@ async function runJob(job, albumUrl) {
 
     const downloadedFiles = await retrieveAllDownloadedFiles(session.id, expectedBatches);
 
-    // ---- ORDERING FIX (part 1) ----
-    // Sort batch ZIPs by filename with natural/numeric compare so (1_10) sorts
-    // before (11_14), instead of lexicographically where "_" > "1".
     downloadedFiles.sort((a, b) =>
       (a.filename || "").localeCompare(b.filename || "", undefined, { numeric: true })
     );
@@ -356,9 +353,6 @@ async function runJob(job, albumUrl) {
     }
     if (mp3s.length === 0) throw new Error("Downloaded files contained no MP3 tracks.");
 
-    // ---- ORDERING FIX (part 2) ----
-    // Sort the individual MP3s by filename with natural/numeric compare so
-    // 1.mp3 < 2.mp3 < ... < 10.mp3 < 11.mp3 (lexicographic alone would put 10 before 2).
     mp3s.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     console.log(`[order] first 5 tracks: ${mp3s.slice(0, 5).map(m => m.name).join(", ")}`);
 
