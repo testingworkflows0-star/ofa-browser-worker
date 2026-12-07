@@ -6,7 +6,7 @@ import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const VERSION = "2026-12-07-final-11";
+const VERSION = "2026-12-07-final-12";
 const app = express();
 
 app.use((req, res, next) => {
@@ -26,7 +26,7 @@ const DATA_DIR = process.env.DATA_DIR || "/tmp";
 const JOBS_FILE = path.join(DATA_DIR, "jobs.json");
 const OFA_URL = "https://oneforalldownloader.com/";
 const MAX_ATTEMPTS = 20;
-const MAX_SAME_FILENAME_REPEAT = 4; // Keep at 4 for safety
+const MAX_SAME_FILENAME_REPEAT = 4; 
 const DOWNLOAD_TIMEOUT_MS = 90000;
 
 const jobs = new Map();
@@ -236,21 +236,22 @@ async function downloadAllBatches(page, job) {
     if (!dl) { console.log(`[attempt ${attempts}] no download after retries — stopping.`); break; }
 
     const filename = dl.suggestedFilename() || `unknown-${attempts}.zip`;
+    console.log(`[attempt ${attempts}] downloaded: ${filename}`);
     
-    // THE SPEED FIX: If it's a duplicate, cancel the download immediately!
+    // We MUST let the duplicate finish so the OFA site knows it's done and moves to batch 2.
+    try { await dl.path(); } catch (err) { throw new Error(`Download failed: ${err.message}`); }
+
+    if (attempts === 1) {
+      job.albumName = cleanAlbumName(filename);
+      console.log(`[name] Detected album name: ${job.albumName}`);
+    }
+
     if (filename === lastFilename) {
       consecutiveSame += 1;
-      console.log(`[attempt ${attempts}] same filename (${consecutiveSame}/${MAX_SAME_FILENAME_REPEAT}) — cancelling to save time...`);
-      await dl.cancel().catch(() => {});
+      console.log(`[attempt ${attempts}] same filename (${consecutiveSame}/${MAX_SAME_FILENAME_REPEAT})`);
     } else {
       consecutiveSame = 0; lastFilename = filename; uniqueFilenames.add(filename);
-      console.log(`[attempt ${attempts}] NEW batch detected: ${filename} — downloading fully...`);
-      try { await dl.path(); } catch (err) { throw new Error(`Download failed: ${err.message}`); }
-      
-      if (attempts === 1) {
-        job.albumName = cleanAlbumName(filename);
-        console.log(`[name] Detected album name: ${job.albumName}`);
-      }
+      console.log(`[attempt ${attempts}] NEW batch (${uniqueFilenames.size} unique)`);
     }
 
     if (consecutiveSame >= MAX_SAME_FILENAME_REPEAT) { break; }
@@ -259,10 +260,9 @@ async function downloadAllBatches(page, job) {
     const next = await findNextBatchElement(page);
     if (next) {
       await next.loc.click({ timeout: 30000 }).catch(() => {});
-      await page.waitForTimeout(2000);
+      await page.waitForTimeout(3000);
     } else {
-      // Short wait since we are cancelling duplicates
-      await page.waitForTimeout(5000);
+      await page.waitForTimeout(10000);
     }
   }
   console.log(`[loop] finished with ${uniqueFilenames.size} unique batch(es).`);
