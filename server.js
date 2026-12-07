@@ -6,7 +6,7 @@ import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const VERSION = "2026-12-07-final-2";
+const VERSION = "2026-12-07-final-3";
 const app = express();
 app.use(express.json({ limit: "32kb" }));
 
@@ -18,7 +18,9 @@ const DATA_DIR = process.env.DATA_DIR || "/tmp";
 const JOBS_FILE = path.join(DATA_DIR, "jobs.json");
 const FILE_TTL_MS = Number(process.env.FILE_TTL_MS) || 60 * 60 * 1000;
 const OFA_URL = "https://oneforalldownloader.com/";
-const MAX_BATCHES = 100;
+const MAX_ATTEMPTS = 20;
+const MAX_SAME_FILENAME_REPEAT = 3;
+const DOWNLOAD_TIMEOUT_MS = 90000;
 
 const jobs = new Map();
 if (!API_KEY || !PROJECT_ID || !ACCESS_TOKEN) {
@@ -201,30 +203,40 @@ async function findNextBatchElement(page) {
   return null;
 }
 
-// Click, await the download event, then await full file transfer.
-// Returns the download handle, or null if no download started within timeoutMs.
-async function clickAndAwaitComplete(button, timeoutMs) {
-  const page = button.page();
-  const dlPromise = page.waitForEvent("download", { timeout: timeoutMs }).catch(() => null);
-  await button.click({ timeout: 30000 }).catch(async (err) => {
-    console.warn(`[click] normal click failed (${err.message}), trying JS click`);
-    await button.evaluate(el => el.click()).catch(() => {});
-  });
-  const dl = await dlPromise;
-  if (!dl) return null;
-  try {
-    await dl.path(); // resolves only when transfer completes
-  } catch (err) {
-    throw new Error(`Download failed: ${err.message}`);
+// Click Download Playlist and wait for the download event to fire.
+// Retries once after 5s if the first click didn't trigger anything.
+async function clickAndAwaitDownload(page, mainButton, attemptNum) {
+  for (let tryNum = 1; tryNum <= 2; tryNum++) {
+    if (tryNum > 1) {
+      console.log(`[attempt ${attemptNum}] retry ${tryNum - 1}: no download yet, retrying in 5s...`);
+      await page.waitForTimeout(5000);
+      await mainButton.waitFor({ state: "visible", timeout: 60000 }).catch(() => {});
+    }
+    const downloadPromise = page.waitForEvent("download", { timeout: DOWNLOAD_TIMEOUT_MS });
+    try {
+      await mainButton.click({ timeout: 30000 });
+    } catch (err) {
+      console.warn(`[attempt ${attemptNum}] click try ${tryNum} failed: ${err.message}`);
+      downloadPromise.catch(() => {});
+      continue;
+    }
+    try {
+      const dl = await downloadPromise;
+      return dl;
+    } catch (err) {
+      console.log(`[attempt ${attemptNum}] click try ${tryNum}: no download within ${DOWNLOAD_TIMEOUT_MS / 1000}s`);
+    }
   }
-  return dl;
+  return null;
 }
 
 async function downloadAllBatches(page, job) {
-  const MAX_ATTEMPTS = 30;
-  const MAX_SAME_FILENAME_REPEAT = 4;
   const mainButton = page.getByRole("button", { name: MAIN_BUTTON_RE }).first();
   await mainButton.waitFor({ state: "visible", timeout: 840000 });
+
+  // Let the page finish loading all JS handlers before the first click.
+  await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
+  await page.waitForTimeout(2000);
 
   let attempts = 0;
   let consecutiveSame = 0;
@@ -237,24 +249,29 @@ async function downloadAllBatches(page, job) {
     await page.locator("select.preview-select").first().selectOption("mp3").catch(() => {});
     await page.getByRole("button", { name: /128\s*kbps/i }).first().click({ timeout: 5000 }).catch(() => {});
     await mainButton.waitFor({ state: "visible", timeout: 180000 });
+    await page.waitForTimeout(1000);
 
-    console.log(`[attempt ${attempts}] clicking Download Playlist and awaiting full transfer...`);
-    const dl = await clickAndAwaitComplete(mainButton, 180000);
+    console.log(`[attempt ${attempts}] clicking Download Playlist and awaiting download event...`);
+    const dl = await clickAndAwaitDownload(page, mainButton, attempts);
     if (!dl) {
-      console.log(`[attempt ${attempts}] no download started — assuming done.`);
+      console.log(`[attempt ${attempts}] no download after retries — stopping.`);
       break;
     }
+
     const filename = dl.suggestedFilename() || `unknown-${attempts}.zip`;
-    console.log(`[attempt ${attempts}] fully downloaded: ${filename}`);
+    console.log(`[attempt ${attempts}] download event fired: ${filename}`);
+
+    try { await dl.path(); } catch (err) { throw new Error(`Download failed: ${err.message}`); }
+    console.log(`[attempt ${attempts}] fully downloaded`);
 
     if (filename === lastFilename) {
       consecutiveSame += 1;
-      console.log(`[attempt ${attempts}] same filename as last (${consecutiveSame}/${MAX_SAME_FILENAME_REPEAT})`);
+      console.log(`[attempt ${attempts}] same filename (${consecutiveSame}/${MAX_SAME_FILENAME_REPEAT})`);
     } else {
       consecutiveSame = 0;
       lastFilename = filename;
       uniqueFilenames.add(filename);
-      console.log(`[attempt ${attempts}] NEW batch detected (${uniqueFilenames.size} unique so far)`);
+      console.log(`[attempt ${attempts}] NEW batch (${uniqueFilenames.size} unique so far)`);
     }
 
     if (consecutiveSame >= MAX_SAME_FILENAME_REPEAT) {
@@ -268,12 +285,10 @@ async function downloadAllBatches(page, job) {
     const next = await findNextBatchElement(page);
     if (next) {
       console.log(`[attempt ${attempts}] next-batch control found — clicking`);
-      await next.loc.click({ timeout: 30000 }).catch(async () => {
-        await next.loc.evaluate(el => el.click()).catch(() => {});
-      });
+      await next.loc.click({ timeout: 30000 }).catch(() => {});
       await page.waitForTimeout(3000);
     } else {
-      console.log(`[attempt ${attempts}] no next-batch control — waiting 15s for page to advance...`);
+      console.log(`[attempt ${attempts}] no next-batch control — waiting 15s for page to advance`);
       await page.waitForTimeout(15000);
     }
   }
