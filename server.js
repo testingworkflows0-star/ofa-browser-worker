@@ -6,10 +6,9 @@ import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const VERSION = "2026-12-07-final-6";
+const VERSION = "2026-12-07-final-8";
 const app = express();
 
-// THIS FIXES THE BROWSER CONNECTION ERRORS
 app.use((req, res, next) => {
   res.header("Access-Control-Allow-Origin", "*");
   res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization");
@@ -70,7 +69,7 @@ app.post("/prepare", (req, res) => {
   if (!/^https?:\/\//i.test(albumUrl)) return res.status(400).json({ error: "A valid album URL is required." });
 
   const jobId = randomUUID();
-  const job = { id: jobId, status: "queued", createdAt: Date.now(), filePath: null, error: null, batches: 0, mp3Count: 0 };
+  const job = { id: jobId, status: "queued", createdAt: Date.now(), filePath: null, error: null, batches: 0, mp3Count: 0, albumName: "music-library" };
   jobs.set(jobId, job); scheduleSave();
   
   res.status(202).json({ jobId, status: job.status });
@@ -87,6 +86,7 @@ app.get("/status/:jobId", (req, res) => {
   if (!job) return res.status(404).json({ error: "Job not found" });
   return res.json({
     jobId: job.id, status: job.status, batches: job.batches, mp3Count: job.mp3Count,
+    albumName: job.albumName,
     error: job.status === "failed" ? job.error : undefined,
     downloadUrl: job.status === "completed" ? `/download/${job.id}` : undefined
   });
@@ -96,7 +96,9 @@ app.get("/download/:jobId", (req, res) => {
   const job = jobs.get(req.params.jobId);
   if (!job) return res.status(404).json({ error: "Job not found" });
   if (job.status !== "completed" || !job.filePath) return res.status(409).json({ error: "ZIP is not ready yet", status: job.status });
-  res.download(job.filePath, "music-library.zip", (error) => {
+  
+  const downloadName = `${job.albumName}.zip`;
+  res.download(job.filePath, downloadName, (error) => {
     if (error) console.error("ZIP delivery failed:", job.id, error.message);
   });
 });
@@ -123,20 +125,40 @@ function buildFinalZip(mp3Entries) {
   const out = new AdmZip();
   const used = new Set();
   const seenHashes = new Set();
+  let skipped = 0;
+  let trackNum = 1;
+
   for (const { name, data } of mp3Entries) {
     const hash = createHash("sha256").update(data).digest("hex");
-    if (seenHashes.has(hash)) continue;
+    if (seenHashes.has(hash)) { skipped++; continue; }
     seenHashes.add(hash);
-    const base = name || "track.mp3";
-    let unique = base; let n = 2;
+
+    let cleanName = (name || "track.mp3").replace(/^\d+[\s._-]+/, "");
+    if (!cleanName || !cleanName.endsWith(".mp3")) cleanName = `track_${trackNum}.mp3`;
+
+    const trackStr = String(trackNum).padStart(2, '0');
+    let unique = `${trackStr} - ${cleanName}`;
+    
+    let n = 2;
     while (used.has(unique.toLowerCase())) {
-      const ext = path.extname(base) || ".mp3";
-      unique = `${path.basename(base, ext)} (${n})${ext}`; n += 1;
+      const ext = path.extname(cleanName) || ".mp3";
+      unique = `${trackStr} - ${path.basename(cleanName, ext)} (${n})${ext}`; n += 1;
     }
     used.add(unique.toLowerCase());
     out.addFile(unique, data);
+    trackNum++;
   }
+  if (skipped) console.log(`[zip] skipped ${skipped} duplicate MP3(s)`);
   return out.toBuffer();
+}
+
+function cleanAlbumName(rawFilename) {
+  if (!rawFilename) return "music-library";
+  let clean = rawFilename.replace(/\.zip$/i, "");
+  clean = clean.replace(/\(\d+_\d+\)/g, "");
+  clean = clean.replace(/-128-mp3/i, "");
+  clean = clean.replace(/[-\s]+$/, "").trim();
+  return clean || "music-library";
 }
 
 async function listSessionDownloads(sessionId) {
@@ -218,6 +240,11 @@ async function downloadAllBatches(page, job) {
     console.log(`[attempt ${attempts}] downloaded: ${filename}`);
     try { await dl.path(); } catch (err) { throw new Error(`Download failed: ${err.message}`); }
 
+    if (attempts === 1) {
+      job.albumName = cleanAlbumName(filename);
+      console.log(`[name] Detected album name: ${job.albumName}`);
+    }
+
     if (filename === lastFilename) {
       consecutiveSame += 1;
       console.log(`[attempt ${attempts}] same filename (${consecutiveSame}/${MAX_SAME_FILENAME_REPEAT})`);
@@ -282,14 +309,13 @@ async function runJob(job, albumUrl) {
       else if (file.bytes.length >= 2 && file.bytes.subarray(0, 2).toString() === "PK") mp3s.push(...extractMp3s(file.bytes));
     }
     
-    mp3s.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     const finalBuffer = buildFinalZip(mp3s);
     downloadPath = path.join(DATA_DIR, `${job.id}.zip`);
     await fs.writeFile(downloadPath, finalBuffer);
 
     job.filePath = downloadPath; job.mp3Count = mp3s.length; job.status = "completed";
     job.completedAt = Date.now(); scheduleSave();
-    console.log(`OFA job completed: ${job.id} | MP3s: ${mp3s.length}`);
+    console.log(`OFA job completed: ${job.id} | Name: ${job.albumName} | MP3s: ${mp3s.length}`);
   } catch (error) {
     if (downloadPath) await fs.rm(downloadPath, { force: true }).catch(() => {});
     job.status = "failed"; job.error = error?.message || "Download failed";
