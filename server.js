@@ -6,7 +6,7 @@ import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const VERSION = "2026-12-07-final-8";
+const VERSION = "2026-12-07-final-9";
 const app = express();
 
 app.use((req, res, next) => {
@@ -24,11 +24,11 @@ const API_KEY = process.env.BROWSERBASE_API_KEY;
 const PROJECT_ID = process.env.BROWSERBASE_PROJECT_ID;
 const DATA_DIR = process.env.DATA_DIR || "/tmp";
 const JOBS_FILE = path.join(DATA_DIR, "jobs.json");
-const FILE_TTL_MS = Number(process.env.FILE_TTL_MS) || 60 * 60 * 1000;
 const OFA_URL = "https://oneforalldownloader.com/";
-const MAX_ATTEMPTS = 20;
-const MAX_SAME_FILENAME_REPEAT = 3;
-const DOWNLOAD_TIMEOUT_MS = 90000;
+const MAX_ATTEMPTS = 30;
+// INCREASED PATIENCE: Wait up to 8 identical downloads before giving up
+const MAX_SAME_FILENAME_REPEAT = 8;
+const DOWNLOAD_TIMEOUT_MS = 120000;
 
 const jobs = new Map();
 if (!API_KEY || !PROJECT_ID) {
@@ -261,9 +261,11 @@ async function downloadAllBatches(page, job) {
       await next.loc.click({ timeout: 30000 }).catch(() => {});
       await page.waitForTimeout(3000);
     } else {
-      await page.waitForTimeout(15000);
+      // INCREASED WAIT: 20 seconds to let the site prepare the next batch
+      await page.waitForTimeout(20000);
     }
   }
+  console.log(`[loop] finished with ${uniqueFilenames.size} unique batch(es).`);
   return Math.max(uniqueFilenames.size, 1);
 }
 
