@@ -6,7 +6,7 @@ import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const VERSION = "2026-12-07-final-10";
+const VERSION = "2026-12-07-final-11";
 const app = express();
 
 app.use((req, res, next) => {
@@ -26,7 +26,7 @@ const DATA_DIR = process.env.DATA_DIR || "/tmp";
 const JOBS_FILE = path.join(DATA_DIR, "jobs.json");
 const OFA_URL = "https://oneforalldownloader.com/";
 const MAX_ATTEMPTS = 20;
-const MAX_SAME_FILENAME_REPEAT = 4;
+const MAX_SAME_FILENAME_REPEAT = 4; // Keep at 4 for safety
 const DOWNLOAD_TIMEOUT_MS = 90000;
 
 const jobs = new Map();
@@ -206,7 +206,7 @@ async function findNextBatchElement(page) {
 async function clickAndAwaitDownload(page, mainButton, attemptNum) {
   for (let tryNum = 1; tryNum <= 2; tryNum++) {
     if (tryNum > 1) {
-      await page.waitForTimeout(5000);
+      await page.waitForTimeout(3000);
       await mainButton.waitFor({ state: "visible", timeout: 60000 }).catch(() => {});
     }
     const downloadPromise = page.waitForEvent("download", { timeout: DOWNLOAD_TIMEOUT_MS });
@@ -236,20 +236,21 @@ async function downloadAllBatches(page, job) {
     if (!dl) { console.log(`[attempt ${attempts}] no download after retries — stopping.`); break; }
 
     const filename = dl.suggestedFilename() || `unknown-${attempts}.zip`;
-    console.log(`[attempt ${attempts}] downloaded: ${filename}`);
-    try { await dl.path(); } catch (err) { throw new Error(`Download failed: ${err.message}`); }
-
-    if (attempts === 1) {
-      job.albumName = cleanAlbumName(filename);
-      console.log(`[name] Detected album name: ${job.albumName}`);
-    }
-
+    
+    // THE SPEED FIX: If it's a duplicate, cancel the download immediately!
     if (filename === lastFilename) {
       consecutiveSame += 1;
-      console.log(`[attempt ${attempts}] same filename (${consecutiveSame}/${MAX_SAME_FILENAME_REPEAT})`);
+      console.log(`[attempt ${attempts}] same filename (${consecutiveSame}/${MAX_SAME_FILENAME_REPEAT}) — cancelling to save time...`);
+      await dl.cancel().catch(() => {});
     } else {
       consecutiveSame = 0; lastFilename = filename; uniqueFilenames.add(filename);
-      console.log(`[attempt ${attempts}] NEW batch (${uniqueFilenames.size} unique)`);
+      console.log(`[attempt ${attempts}] NEW batch detected: ${filename} — downloading fully...`);
+      try { await dl.path(); } catch (err) { throw new Error(`Download failed: ${err.message}`); }
+      
+      if (attempts === 1) {
+        job.albumName = cleanAlbumName(filename);
+        console.log(`[name] Detected album name: ${job.albumName}`);
+      }
     }
 
     if (consecutiveSame >= MAX_SAME_FILENAME_REPEAT) { break; }
@@ -258,9 +259,10 @@ async function downloadAllBatches(page, job) {
     const next = await findNextBatchElement(page);
     if (next) {
       await next.loc.click({ timeout: 30000 }).catch(() => {});
-      await page.waitForTimeout(3000);
+      await page.waitForTimeout(2000);
     } else {
-      await page.waitForTimeout(10000);
+      // Short wait since we are cancelling duplicates
+      await page.waitForTimeout(5000);
     }
   }
   console.log(`[loop] finished with ${uniqueFilenames.size} unique batch(es).`);
@@ -296,7 +298,7 @@ async function runJob(job, albumUrl) {
     await browser.close().catch(() => {}); browser = null;
     await fetch(`https://api.browserbase.com/v1/sessions/${session.id}`, { method: "POST", headers: { "X-BB-API-Key": API_KEY, "Content-Type": "application/json" }, body: JSON.stringify({ projectId: PROJECT_ID, status: "REQUEST_RELEASE" }) });
     sessionReleased = true;
-    await new Promise(r => setTimeout(r, 2500));
+    await new Promise(r => setTimeout(r, 2000));
 
     const downloadedFiles = await retrieveAllDownloadedFiles(session.id, expectedBatches);
     downloadedFiles.sort((a, b) => (a.filename || "").localeCompare(b.filename || "", undefined, { numeric: true }));
