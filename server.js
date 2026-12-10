@@ -6,7 +6,7 @@ import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const VERSION = "2026-12-10-stealth";
+const VERSION = "2026-12-10-final-fixed";
 const app = express();
 
 app.use((req, res, next) => {
@@ -272,22 +272,15 @@ async function runJob(job, albumUrl) {
   let session, browser, downloadPath; let sessionReleased = false;
   try {
     job.status = "running"; scheduleSave();
-    console.log(`[job ${job.id}] starting with Advanced Stealth...`);
+    console.log(`[job ${job.id}] starting standard session...`);
     
-    // THE FIX: Enabling Proxies and Advanced Stealth to bypass the bot-blocker
-    session = await bb.sessions.create({ 
-      projectId: PROJECT_ID, 
-      timeout: 900,
-      proxies: true, 
-      browserSettings: {
-        advancedStealth: true
-      }
-    });
+    // REVERTED: Removed the Enterprise-only "Advanced Stealth" to fix the 403 error.
+    session = await bb.sessions.create({ projectId: PROJECT_ID, timeout: 900 });
     
     browser = await chromium.connectOverCDP(session.connectUrl);
     const context = browser.contexts()[0];
     const page = context.pages()[0] || await context.newPage();
-    page.setDefaultTimeout(60000); // Increased timeout for slow proxies
+    page.setDefaultTimeout(60000); 
 
     await configureBrowserbaseDownloads(context, page);
     
@@ -300,7 +293,6 @@ async function runJob(job, albumUrl) {
     console.log(`[job ${job.id}] clicking Preview...`);
     await page.getByRole("button", { name: /preview/i }).click();
     
-    // Wait for the playlist to generate
     await page.getByText(/playlist/i).first().waitFor({ state: "visible", timeout: 120000 });
 
     const formatSelect = page.locator("select.preview-select");
