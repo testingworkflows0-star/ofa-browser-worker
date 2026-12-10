@@ -6,7 +6,7 @@ import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const VERSION = "2026-12-07-final-12";
+const VERSION = "2026-12-10-stealth";
 const app = express();
 
 app.use((req, res, next) => {
@@ -238,7 +238,6 @@ async function downloadAllBatches(page, job) {
     const filename = dl.suggestedFilename() || `unknown-${attempts}.zip`;
     console.log(`[attempt ${attempts}] downloaded: ${filename}`);
     
-    // We MUST let the duplicate finish so the OFA site knows it's done and moves to batch 2.
     try { await dl.path(); } catch (err) { throw new Error(`Download failed: ${err.message}`); }
 
     if (attempts === 1) {
@@ -273,19 +272,35 @@ async function runJob(job, albumUrl) {
   let session, browser, downloadPath; let sessionReleased = false;
   try {
     job.status = "running"; scheduleSave();
-    session = await bb.sessions.create({ projectId: PROJECT_ID, timeout: 900 });
+    console.log(`[job ${job.id}] starting with Advanced Stealth...`);
+    
+    // THE FIX: Enabling Proxies and Advanced Stealth to bypass the bot-blocker
+    session = await bb.sessions.create({ 
+      projectId: PROJECT_ID, 
+      timeout: 900,
+      proxies: true, 
+      browserSettings: {
+        advancedStealth: true
+      }
+    });
+    
     browser = await chromium.connectOverCDP(session.connectUrl);
     const context = browser.contexts()[0];
     const page = context.pages()[0] || await context.newPage();
-    page.setDefaultTimeout(30000);
+    page.setDefaultTimeout(60000); // Increased timeout for slow proxies
 
     await configureBrowserbaseDownloads(context, page);
-    await page.goto(OFA_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
+    
+    console.log(`[job ${job.id}] loading OFA...`);
+    await page.goto(OFA_URL, { waitUntil: "domcontentloaded", timeout: 90000 });
 
     const urlInput = page.getByPlaceholder(/video or playlist url/i).or(page.locator('input[type="url"]')).or(page.locator('input').first());
     await urlInput.first().fill(albumUrl);
 
+    console.log(`[job ${job.id}] clicking Preview...`);
     await page.getByRole("button", { name: /preview/i }).click();
+    
+    // Wait for the playlist to generate
     await page.getByText(/playlist/i).first().waitFor({ state: "visible", timeout: 120000 });
 
     const formatSelect = page.locator("select.preview-select");
@@ -322,6 +337,7 @@ async function runJob(job, albumUrl) {
     if (downloadPath) await fs.rm(downloadPath, { force: true }).catch(() => {});
     job.status = "failed"; job.error = error?.message || "Download failed";
     job.completedAt = Date.now(); scheduleSave();
+    console.error(`[job ${job.id}] failed:`, job.error);
   } finally {
     if (browser) await browser.close().catch(() => {});
     if (session?.id && !sessionReleased) {
